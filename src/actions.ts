@@ -16,10 +16,12 @@ export type ActionsSchema = {
 	execCommandWithResult: {
 		options: {
 			cmd: string
+			wait: boolean
 			resultType: ResultType
 			loginShell: boolean
 		}
-		result: string | CommandResult
+		/** null when the action doesn't wait for the command to finish */
+		result: string | CommandResult | null
 	}
 }
 
@@ -42,16 +44,6 @@ function formatStderr(stderr: string): string {
 	const trimmed = stderr.trim()
 	if (trimmed.length <= MAX_STDERR_LENGTH) return trimmed
 	return trimmed.slice(0, MAX_STDERR_LENGTH) + '…'
-}
-
-/**
- * Close the channel if the action is aborted, so that the command doesn't keep running in the background.
- * Returns a function to remove the listener once the channel has closed.
- */
-function closeChannelOnAbort(stream: ssh.ClientChannel, signal: AbortSignal): () => void {
-	const onAbort = () => stream.close()
-	signal.addEventListener('abort', onAbort, { once: true })
-	return () => signal.removeEventListener('abort', onAbort)
 }
 
 /** Collects the output of a stream, up to MAX_OUTPUT_BYTES */
@@ -89,19 +81,19 @@ function wrapInLoginShell(cmd: string): string {
 	return `exec "$SHELL" -l -c '${cmd.replaceAll("'", "'\\''")}'`
 }
 
-/**
- * Run a command and capture its output.
- * Only rejects if the command could not be run, or was aborted. A non 0 exit code or STDERR output is part of the result.
- */
-async function captureExecCommand(
-	self: SSHInstance,
-	sshClient: ssh.Client,
-	cmd: string,
-	signal: AbortSignal,
-): Promise<CommandResult> {
-	return new Promise((resolve, reject) => {
-		signal.throwIfAborted()
+/** A command which has been started */
+type StartedCommand = {
+	stream: ssh.ClientChannel
+	/** Resolves with the result once the command has finished. Rejects if the channel fails */
+	done: Promise<CommandResult>
+}
 
+/**
+ * Start a command, resolving once it is running.
+ * Rejects if the command could not be started.
+ */
+async function startExecCommand(self: SSHInstance, sshClient: ssh.Client, cmd: string): Promise<StartedCommand> {
+	return new Promise((resolve, reject) => {
 		self.log('debug', 'Executing command: ' + cmd)
 
 		sshClient.exec(cmd, (err, stream) => {
@@ -110,105 +102,118 @@ async function captureExecCommand(
 				return
 			}
 
-			const removeAbortListener = closeChannelOnAbort(stream, signal)
+			// attach the listeners straight away, so that no output is missed
+			const done = new Promise<CommandResult>((resolveDone, rejectDone) => {
+				const stdout = new OutputCollector()
+				const stderr = new OutputCollector()
+				let exitCode: number | null | undefined
+				let streamError: Error | undefined
 
-			const stdout = new OutputCollector()
-			const stderr = new OutputCollector()
-			let exitCode: number | null | undefined
-			let streamError: Error | undefined
+				stream.stderr.on('data', (data: Buffer) => {
+					stderr.push(data)
+				})
 
-			stream.stderr.on('data', (data: Buffer) => {
-				stderr.push(data)
+				stream.on('data', (data: Buffer) => {
+					stdout.push(data)
+					self.log('debug', data.toString())
+				})
+
+				stream.on('exit', (code: number | null) => {
+					exitCode = code
+				})
+
+				stream.on('error', (e: Error) => {
+					streamError = e
+				})
+
+				stream.on('close', (code?: number | null) => {
+					exitCode ??= code
+
+					if (streamError) {
+						rejectDone(new Error(`Command "${cmd}" failed: ${streamError.message}`))
+					} else {
+						resolveDone({
+							stdout: stdout.toString(),
+							stderr: stderr.toString(),
+							exitCode: exitCode ?? null,
+						})
+					}
+				})
 			})
 
-			stream.on('data', (data: Buffer) => {
-				stdout.push(data)
-				self.log('debug', data.toString())
-			})
-
-			stream.on('exit', (code: number | null) => {
-				exitCode = code
-			})
-
-			stream.on('error', (e: Error) => {
-				streamError = e
-			})
-
-			stream.on('close', (code?: number | null) => {
-				removeAbortListener()
-				exitCode ??= code
-
-				if (signal.aborted) {
-					reject(new Error('Aborted'))
-				} else if (streamError) {
-					reject(new Error(`Command "${cmd}" failed: ${streamError.message}`))
-				} else {
-					resolve({
-						stdout: stdout.toString(),
-						stderr: stderr.toString(),
-						exitCode: exitCode ?? null,
-					})
-				}
-			})
+			resolve({ stream, done })
 		})
 	})
 }
 
 /**
- * Run a single command, resolving once it has finished.
- * Rejects if the command could not be run, exited with a non 0 code, or wrote anything to STDERR.
+ * Run a command and wait for its result.
+ * Only rejects if the command could not be run, or was aborted. A non 0 exit code or STDERR output is part of the result.
  */
-async function runExecCommand(
+async function captureExecCommand(
 	self: SSHInstance,
 	sshClient: ssh.Client,
 	cmd: string,
 	signal: AbortSignal,
-): Promise<void> {
-	const result = await captureExecCommand(self, sshClient, cmd, signal)
+): Promise<CommandResult> {
+	signal.throwIfAborted()
 
-	if (result.exitCode !== 0) {
-		const details = result.stderr ? `: ${formatStderr(result.stderr)}` : ''
-		throw new Error(`Command "${cmd}" exited with code ${result.exitCode}${details}`)
-	} else if (result.stderr) {
-		throw new Error(`Command "${cmd}" wrote to STDERR: ${formatStderr(result.stderr)}`)
+	const { stream, done } = await startExecCommand(self, sshClient, cmd)
+
+	// Close the channel if the action is aborted, so that the command doesn't keep running in the background
+	const onAbort = () => stream.close()
+	if (signal.aborted) onAbort()
+	signal.addEventListener('abort', onAbort, { once: true })
+
+	try {
+		const result = await done
+		signal.throwIfAborted()
+		return result
+	} finally {
+		signal.removeEventListener('abort', onAbort)
 	}
 }
 
 /**
- * Run the commands in an interactive shell session, resolving once the session has closed.
- * Rejects if the session could not be opened, or the shell exited with a non 0 code.
+ * Check the result of a command run by the legacy action, which treats any STDERR output as a failure
+ * @returns a description of the failure, or undefined if it succeeded
  */
-async function runShellCommands(
+function describeLegacyFailure(cmd: string, result: CommandResult): string | undefined {
+	if (result.exitCode !== 0) {
+		const details = result.stderr ? `: ${formatStderr(result.stderr)}` : ''
+		return `Command "${cmd}" exited with code ${result.exitCode}${details}`
+	} else if (result.stderr) {
+		return `Command "${cmd}" wrote to STDERR: ${formatStderr(result.stderr)}`
+	}
+	return undefined
+}
+
+/**
+ * Start the commands in an interactive shell session, resolving once they have been sent.
+ * Rejects if the session could not be opened. Any failure after that is reported with `onFailure`
+ */
+async function startShellCommands(
 	self: SSHInstance,
 	sshClient: ssh.Client,
 	cmds: string,
-	signal: AbortSignal,
+	onFailure: (message: string) => void,
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
-		signal.throwIfAborted()
-
 		sshClient.shell((err, stream) => {
 			if (err) {
 				reject(new Error(`Failed to open shell session: ${err.message}`))
 				return
 			}
 
-			const removeAbortListener = closeChannelOnAbort(stream, signal)
-
 			let streamError: Error | undefined
 
 			stream
 				.on('close', (code?: number | null) => {
-					removeAbortListener()
 					self.log('debug', 'Shell session closed with code: ' + code)
-					if (signal.aborted) {
-						reject(new Error('Aborted'))
-					} else if (streamError) {
-						reject(new Error(`Shell session failed: ${streamError.message}`))
+					if (streamError) {
+						onFailure(`Shell session failed: ${streamError.message}`)
 					} else if (code !== 0) {
-						reject(new Error(`Shell session exited with code ${code}`))
-					} else {
-						resolve()
+						onFailure(`Shell session exited with code ${code}`)
 					}
 				})
 				.on('data', (data: Buffer) => {
@@ -224,6 +229,8 @@ async function runShellCommands(
 
 			self.log('debug', 'Executing commands: ' + input)
 			stream.end(input)
+
+			resolve()
 		})
 	})
 }
@@ -232,6 +239,12 @@ export function updateActionDefinitions(self: SSHInstance): void {
 	const setCommandError = (isError: boolean) => {
 		self.setVariableValues({ [CMD_ERROR_VAR_NAME]: isError })
 		self.checkFeedbacks(CMD_ERROR_FEEDBACK_NAME)
+	}
+
+	/** Report a failure from a command which is no longer being waited for */
+	const reportBackgroundFailure = (message: string) => {
+		self.log('error', message)
+		setCommandError(true)
 	}
 
 	const getReadyClient = (): ssh.Client => {
@@ -244,7 +257,7 @@ export function updateActionDefinitions(self: SSHInstance): void {
 		execCommand: {
 			name: 'Execute SSH Command (Legacy)',
 			description:
-				'Kept for existing buttons. Use "Execute SSH Command and get result" instead, which runs multiple lines in order as a single script.',
+				'Kept for existing buttons. Use "Execute SSH Command" instead, which runs multiple lines in order as a single script.',
 			// list this after the other actions
 			sortName: 'zzz Execute SSH Command (Legacy)',
 			options: [
@@ -258,7 +271,9 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					multiline: true,
 				},
 			],
-			callback: async (event, context) => {
+			// The action completes once the commands have started, the commands are not waited for.
+			// Any failures after that are reported through the log, variable and feedback
+			callback: async (event) => {
 				// make sure that we start our execution status as OK
 				setCommandError(false)
 
@@ -270,35 +285,52 @@ export function updateActionDefinitions(self: SSHInstance): void {
 						.split(/\r?\n/)
 						.filter((cmd) => cmd.trim() !== '')
 
-					const results = await Promise.allSettled(
-						cmds.map(async (cmd) => runExecCommand(self, sshClient, cmd, context.signal)),
+					const started = await Promise.allSettled(
+						cmds.map(async (cmd) => {
+							const command = await startExecCommand(self, sshClient, cmd)
+							command.done.then(
+								(result) => {
+									const failure = describeLegacyFailure(cmd, result)
+									if (failure) reportBackgroundFailure(failure)
+								},
+								(e: Error) => reportBackgroundFailure(e.message),
+							)
+						}),
 					)
-					context.signal.throwIfAborted()
 
-					const failures = results.flatMap((result) =>
+					const failures = started.flatMap((result) =>
 						result.status === 'rejected'
 							? [result.reason instanceof Error ? result.reason.message : String(result.reason)]
 							: [],
 					)
 					if (failures.length) throw new Error(failures.join('\n'))
 				} catch (e) {
-					// an aborted action is not a command error, and companion ignores the thrown error
-					if (!context.signal.aborted) setCommandError(true)
+					setCommandError(true)
 					throw e
 				}
 			},
 		},
 		execCommandWithResult: {
-			name: 'Execute SSH Command and get result',
-			description: 'Runs a command, and provides its output as the result of the action',
+			name: 'Execute SSH Command',
+			description: 'Runs a command. When waiting for it to finish, its output is provided as the result of the action',
 			options: [
 				{
 					id: 'cmd',
 					type: 'textinput',
 					label: 'Command',
-					description: 'Multiple lines are run in order as a single script, and their combined output is returned.',
+					description: 'Multiple lines are run in order as a single script.',
 					useVariables: true,
 					multiline: true,
+				},
+				{
+					id: 'wait',
+					type: 'checkbox',
+					label: 'Wait for the command to finish',
+					default: true,
+					description:
+						'Wait for the command to finish, to provide its output as the result. Disable this for commands which take a long time and nothing needs to wait for, as Companion may stop long running actions.',
+					// used by isVisibleExpression
+					disableAutoExpression: true,
 				},
 				{
 					id: 'resultType',
@@ -312,6 +344,7 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					description:
 						'Output: the text the command printed, the action fails if the command exits with a non 0 code.\n' +
 						'Full result: an object of `stdout`, `stderr` and `exitCode`, the action only fails if the command could not be run.',
+					isVisibleExpression: '$(options:wait)',
 				},
 				{
 					id: 'loginShell',
@@ -333,6 +366,23 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					// Companion resolves useVariables options before invoking the callback.
 					let cmd = String(event.options.cmd ?? '')
 					if (event.options.loginShell) cmd = wrapInLoginShell(cmd)
+
+					if (event.options.wait === false) {
+						// The action completes once the command has started. Any failures after that are reported through the log, variable and feedback
+						const command = await startExecCommand(self, sshClient, cmd)
+						command.done.then(
+							(result) => {
+								if (result.exitCode !== 0) {
+									const details = result.stderr ? `: ${formatStderr(result.stderr)}` : ''
+									reportBackgroundFailure(`Command exited with code ${result.exitCode}${details}`)
+								} else if (result.stderr) {
+									setCommandError(true)
+								}
+							},
+							(e: Error) => reportBackgroundFailure(e.message),
+						)
+						return null
+					}
 
 					const result = await captureExecCommand(self, sshClient, cmd, context.signal)
 					result.stdout = trimTrailingNewline(result.stdout)
@@ -368,7 +418,9 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					multiline: true,
 				},
 			],
-			callback: async (event, context) => {
+			// The action completes once the commands have been sent, the shell session is not waited for.
+			// Any failures after that are reported through the log, variable and feedback
+			callback: async (event) => {
 				// make sure that we start our execution status as OK
 				setCommandError(false)
 
@@ -376,10 +428,9 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					const sshClient = getReadyClient()
 
 					// Companion resolves useVariables options before invoking the callback.
-					await runShellCommands(self, sshClient, String(event.options.cmd ?? ''), context.signal)
+					await startShellCommands(self, sshClient, String(event.options.cmd ?? ''), reportBackgroundFailure)
 				} catch (e) {
-					// an aborted action is not a command error, and companion ignores the thrown error
-					if (!context.signal.aborted) setCommandError(true)
+					setCommandError(true)
 					throw e
 				}
 			},

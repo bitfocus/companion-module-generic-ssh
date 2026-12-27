@@ -28,10 +28,10 @@ If the connection is lost, the module reconnects automatically, waiting a little
 
 ### Actions
 
-- **Execute SSH Command and get result**
-  - Runs a command, and provides its output as the result of the action. Choose where to store the result (such as a local or custom variable) in the action.
-  - Multiple lines are run in order as a single script, so variables set on one line are available on the next, and the combined output is returned.
-  - Result:
+- **Execute SSH Command**
+  - Runs a command. Multiple lines are run in order as a single script, so variables set on one line are available on the next.
+  - Wait for the command to finish: when enabled (the default), the action waits for the command to finish and provides its output as the result of the action. Choose where to store the result (such as a local or custom variable) in the action. Disable this for commands which take a long time, when nothing needs to wait for them, as Companion may stop actions which run for a long time.
+  - Result (when waiting):
     - Output: the text the command printed to STDOUT, without the final line break. The action fails if the command exits with a non 0 code.
     - Full result: an object with `stdout`, `stderr` and `exitCode`, for example use `$(local:result).exitCode` in an expression. The action only fails if the command could not be run, so commands like `systemctl is-active` which use the exit code to report a state can still be used.
   - Run as login shell: loads the user's profile before running the command, like an interactive session does. Enable this if commands or `PATH` changes from your profile are not found. This requires a unix style shell on the server.
@@ -40,17 +40,17 @@ If the connection is lost, the module reconnects automatically, waiting a little
   - Runs the commands in an interactive shell session, like typing them into a terminal. Each line is run in order, after the previous one has finished.
   - Use this for commands which need a terminal, or to answer a prompt from a command (see Limitations below).
   - When the commands are done, `exit` is sent to close the session. For some commands this may not work, and the session may stay open. You can try putting `;exit` at the end of the command (or something similar, depending on your shell) to close the session.
-  - The action fails if the shell session exits with a non 0 code. STDERR can't be told apart from other output in a shell session, so it doesn't count as an error for this action.
+  - A shell session which exits with a non 0 code is reported as a failure. STDERR can't be told apart from other output in a shell session, so it doesn't count as an error for this action.
 - **Execute SSH Command (Legacy)**
-  - This action is kept so that existing buttons keep working. For new buttons, use "Execute SSH Command and get result" instead.
+  - This action is kept so that existing buttons keep working. For new buttons, use "Execute SSH Command" instead.
   - Each line is run as a separate command, and all of the commands are started at the same time, without waiting for each other.
-  - The action fails if any of the commands exit with a non 0 code, or write anything to STDERR.
+  - A command which exits with a non 0 code, or writes anything to STDERR, is reported as a failure.
 
-For all of the actions:
+When "Execute SSH Command" waits for the command to finish and the running actions are aborted, the command is stopped.
 
-- The action finishes once the command(s) have finished, so an action group set to wait will wait for the commands. If the action fails, the error is shown in the Companion log.
-- If the running actions are aborted, the command is stopped.
-- The output from the server is written to the debug log.
+Otherwise, the actions finish as soon as the commands have been started, without waiting for them. If a command fails after that, the error is shown in the Companion log, and the Command Error feedback and variable are set.
+
+The output from the server is written to the debug log.
 
 ### Feedbacks
 

@@ -242,7 +242,11 @@ export function updateActionDefinitions(self: SSHInstance): void {
 
 	self.setActionDefinitions({
 		execCommand: {
-			name: 'Execute SSH Command',
+			name: 'Execute SSH Command (Legacy)',
+			description:
+				'Kept for existing buttons. Use "Execute SSH Command and get result" instead, which runs multiple lines in order as a single script.',
+			// list this after the other actions
+			sortName: 'zzz Execute SSH Command (Legacy)',
 			options: [
 				{
 					id: 'cmd',

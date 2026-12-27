@@ -21,7 +21,8 @@ Configuration fields:
 
 ### Action Usage
 
-- Execute SSH Command
+- Execute SSH Command (Legacy)
+  - This action is kept so that existing buttons keep working. For new buttons, use "Execute SSH Command and get result" instead.
   - Allows for the execution of commands with the "Command Error" feedback
     - The feedback will activate if the last command(s) ran from this action returned a non 0 exit code, or if the command(s) wrote anything to STDERR.
   - Allows for asynchronous execution of multiple commands by putting each one on its own line.

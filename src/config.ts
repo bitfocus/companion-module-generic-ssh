@@ -54,24 +54,30 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		id: 'password',
 		label: 'Password',
 		width: 6,
+		description: 'Leave empty to use key-based authentication',
 	},
 	{
 		type: 'textinput',
 		id: 'privatekeypath',
-		label: 'Full path to Private Key file on local system (key-based authentication)',
+		label: 'Private Key file',
 		width: 6,
+		description:
+			'Full path to the private key file on the machine running Companion. Only used when no password is set',
 	},
 	{
 		type: 'secret-text',
 		id: 'passphrase',
-		label: 'Passphrase (key-based authentication)',
+		label: 'Private Key passphrase',
 		width: 6,
+		description: 'Only needed if the private key is encrypted',
+		isVisibleExpression: `$(options:privatekeypath) != ''`,
 	},
 	{
 		type: 'number',
 		id: 'keepaliveInterval',
-		label: 'Keepalive Interval in ms (0 to disable)',
+		label: 'Keepalive Interval (ms)',
 		width: 6,
+		description: 'How often to send keepalive messages, to stop the connection being closed. 0 to disable',
 		min: 0,
 		max: 600_000,
 		default: DEFAULT_KEEPALIVE_INTERVAL,
@@ -79,8 +85,9 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 	{
 		type: 'number',
 		id: 'handshakeCompleteTimeout',
-		label: 'Handshake timeout in ms',
+		label: 'Handshake timeout (ms)',
 		width: 6,
+		description: 'How long to wait for the SSH handshake to complete before giving up',
 		min: 10,
 		max: 600_000,
 		default: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -90,6 +97,7 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		id: 'preferedCipher',
 		label: 'Prefered Cipher Methods',
 		width: 6,
+		description: 'Prefer these ciphers when negotiating with the server. Auto uses the default order',
 		default: Ciphers.AUTO,
 		choices: [
 			{

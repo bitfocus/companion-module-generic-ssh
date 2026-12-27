@@ -11,12 +11,15 @@ export type SSHConfig = {
 	host: string
 	port: number
 	username: string
-	password: string
 	privatekeypath: string
-	passphrase: string
 	keepaliveInterval: number
 	handshakeCompleteTimeout: number
 	preferedCipher: Ciphers
+}
+
+export type SSHSecrets = {
+	password: string
+	passphrase: string
 }
 
 export const DEFAULT_PORT = 22
@@ -47,7 +50,7 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		width: 6,
 	},
 	{
-		type: 'textinput',
+		type: 'secret-text',
 		id: 'password',
 		label: 'Password',
 		width: 6,
@@ -59,7 +62,7 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		width: 6,
 	},
 	{
-		type: 'textinput',
+		type: 'secret-text',
 		id: 'passphrase',
 		label: 'Passphrase (key-based authentication)',
 		width: 6,

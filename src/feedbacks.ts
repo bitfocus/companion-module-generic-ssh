@@ -1,8 +1,7 @@
-import type { InstanceBase } from '@companion-module/base'
-import type { SSHConfig } from './config.js'
+import type { SSHInstance } from './main.js'
 import { CMD_ERROR_FEEDBACK_NAME, CMD_ERROR_VAR_NAME } from './constants.js'
 
-export function updateFeedbackDefinitions(self: InstanceBase<SSHConfig>): void {
+export function updateFeedbackDefinitions(self: SSHInstance): void {
 	self.setFeedbackDefinitions({
 		[CMD_ERROR_FEEDBACK_NAME]: {
 			name: 'Command Error',

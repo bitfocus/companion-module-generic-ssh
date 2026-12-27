@@ -1,9 +1,11 @@
 import {
+	Ciphers,
 	ConfigFields,
 	DEFAULT_HANDSHAKE_TIMEOUT,
 	DEFAULT_KEEPALIVE_INTERVAL,
 	DEFAULT_PORT,
 	type SSHConfig,
+	type SSHSecrets,
 } from './config.js'
 import { InstanceBase, runEntrypoint, InstanceStatus, type SomeCompanionConfigField } from '@companion-module/base'
 import { updateActionDefinitions } from './actions.js'
@@ -20,8 +22,9 @@ function toNumberOr(value: unknown, fallback: number): number {
 	return Number.isFinite(num) ? num : fallback
 }
 
-export class SSHInstance extends InstanceBase<SSHConfig> {
+export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 	config: SSHConfig | undefined
+	secrets: SSHSecrets | undefined
 
 	reconnectTimer?: NodeJS.Timeout
 
@@ -32,8 +35,9 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 		super(internal)
 	}
 
-	async init(config: SSHConfig): Promise<void> {
+	async init(config: SSHConfig, _isFirstInit: boolean, secrets: SSHSecrets): Promise<void> {
 		this.config = config
+		this.secrets = secrets
 
 		this.updateActions() // export actions
 		this.updateFeedbacks() // export feedbacks
@@ -77,6 +81,8 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 		this.destroySSH()
 
 		const config = this.config
+		const password = this.secrets?.password || undefined
+		const passphrase = this.secrets?.passphrase || undefined
 		if (!config?.host) {
 			this.updateStatus(InstanceStatus.BadConfig, 'No host configured')
 			return
@@ -91,7 +97,7 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 
 		let loadedPrivateKey: string | undefined
 		// we will enable key-based authentication and load the key from the filepath if there is no password present
-		if (!config.password) {
+		if (!password) {
 			if (config.privatekeypath) {
 				try {
 					// since we are configured to use key-based authentication, we will configure the client config to do so.
@@ -110,9 +116,9 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 			host: config.host,
 			port: toNumberOr(config.port, DEFAULT_PORT),
 			username: config.username,
-			password: config.password || undefined,
+			password,
 			privateKey: loadedPrivateKey,
-			passphrase: config.passphrase || undefined,
+			passphrase,
 			keepaliveInterval: toNumberOr(config.keepaliveInterval, DEFAULT_KEEPALIVE_INTERVAL),
 			tryKeyboard: true,
 			algorithms: createAlgorithmsObjectForSSH2(config),
@@ -138,16 +144,6 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 		sshClient.on('error', (err) => {
 			if (!isCurrent()) return
 			this.log('error', 'Server connection error: ' + err)
-			this.log(
-				'debug',
-				'Connection config: ' +
-					JSON.stringify({
-						...clientConfig,
-						password: clientConfig.password ? '***' : undefined,
-						privateKey: clientConfig.privateKey ? '***' : undefined,
-						passphrase: clientConfig.passphrase ? '***' : undefined,
-					}),
-			)
 			this.sshReady = false
 			this.updateStatus(InstanceStatus.ConnectionFailure)
 			this.queueReconnect()
@@ -196,13 +192,22 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 			this.log('debug', 'Interactive triggered: ' + JSON.stringify(instructions))
 			this.log('debug', 'Interactive triggered: ' + JSON.stringify(instructionsLang))
 			this.log('debug', 'Interactive triggered: ' + JSON.stringify(prompts))
-			if (prompts.length === 1 && /Password/i.test(prompts[0].prompt) && config.password) {
-				finish([config.password])
+			if (prompts.length === 1 && /Password/i.test(prompts[0].prompt) && password) {
+				finish([password])
 			} else {
 				// we can't answer these prompts, so respond with nothing to let the server move on rather than hanging
 				finish([])
 			}
 		})
+
+		// Only log known non-secret values, so that credentials can never end up in the logs
+		this.log(
+			'debug',
+			`Connecting to ${clientConfig.username ?? ''}@${clientConfig.host}:${clientConfig.port} ` +
+				`using ${password ? 'password' : loadedPrivateKey ? 'private-key' : 'no'} authentication ` +
+				`(keepalive: ${clientConfig.keepaliveInterval}ms, handshake timeout: ${clientConfig.readyTimeout}ms, ` +
+				`cipher: ${Ciphers[config.preferedCipher] ?? config.preferedCipher})`,
+		)
 
 		this.updateStatus(InstanceStatus.Connecting)
 
@@ -226,8 +231,9 @@ export class SSHInstance extends InstanceBase<SSHConfig> {
 		this.destroySSH()
 	}
 
-	async configUpdated(config: SSHConfig): Promise<void> {
+	async configUpdated(config: SSHConfig, secrets: SSHSecrets): Promise<void> {
 		this.config = config
+		this.secrets = secrets
 		this.initSSH() // restart SSH connection when the config is updated
 	}
 

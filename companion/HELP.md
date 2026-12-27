@@ -28,6 +28,14 @@ Configuration fields:
     - Asynchronous means that all of the commands will be executed roughly at the same time, and they will not wait for the previous command to finish executing before the next ones start executing.
   - The action finishes once all of the commands have finished. If any of them fail, the action fails and the error is shown in the Companion log.
   - You can see the output from the remote server in the debug log in Companion.
+- Execute SSH Command and get result
+  - Runs a command, and provides its output as the result of the action. Choose where to store the result (such as a local or custom variable) in the action.
+  - Multiple lines are run in order as a single script, so variables set on one line are available on the next, and the combined output is returned.
+  - Result:
+    - Output: the text the command printed to STDOUT, without the final line break. The action fails if the command exits with a non 0 code.
+    - Full result: an object with `stdout`, `stderr` and `exitCode`, for example use `$(local:result).exitCode` in an expression. The action only fails if the command could not be run, so commands like `systemctl is-active` which use the exit code to report a state can still be used.
+  - Run as login shell: loads the user's profile before running the command, like an interactive session does. Enable this if commands or `PATH` changes from your profile are not found.
+  - Output is limited to 64KB.
 - Execute SSH Command in Shell Session (Advanced)
   - Allows for the execution of commands within an interactive shell session.
   - Allows for synchronous execution of multiple commands by putting each one on its own line.

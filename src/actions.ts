@@ -13,7 +13,27 @@ export type ActionsSchema = {
 			cmd: string
 		}
 	}
+	execCommandWithResult: {
+		options: {
+			cmd: string
+			resultType: ResultType
+			loginShell: boolean
+		}
+		result: string | CommandResult
+	}
 }
+
+type ResultType = 'stdout' | 'full'
+
+/** The full result of running a command */
+type CommandResult = {
+	stdout: string
+	stderr: string
+	exitCode: number | null
+}
+
+/** Limit how much output gets captured from a command, so that a runaway command can't fill memory or variables */
+const MAX_OUTPUT_BYTES = 64 * 1024
 
 /** Limit how much of STDERR gets put into an error message */
 const MAX_STDERR_LENGTH = 500
@@ -34,16 +54,51 @@ function closeChannelOnAbort(stream: ssh.ClientChannel, signal: AbortSignal): ()
 	return () => signal.removeEventListener('abort', onAbort)
 }
 
+/** Collects the output of a stream, up to MAX_OUTPUT_BYTES */
+class OutputCollector {
+	readonly #chunks: Buffer[] = []
+	#length = 0
+	#truncated = false
+
+	push(data: Buffer): void {
+		const remaining = MAX_OUTPUT_BYTES - this.#length
+		if (data.length > remaining) this.#truncated = true
+		if (remaining <= 0) return
+
+		const chunk = data.length > remaining ? data.subarray(0, remaining) : data
+		this.#chunks.push(chunk)
+		this.#length += chunk.length
+	}
+
+	toString(): string {
+		// decode once at the end, so that multi-byte characters split across chunks are not corrupted
+		const text = Buffer.concat(this.#chunks).toString('utf8')
+		return this.#truncated ? text + '\n[output truncated]' : text
+	}
+}
+
+/** Remove a single trailing line break, so that `hostname` gives `myhost` rather than `myhost\n` */
+function trimTrailingNewline(text: string): string {
+	return text.replace(/\r?\n$/, '')
+}
+
 /**
- * Run a single command, resolving once it has finished.
- * Rejects if the command could not be run, exited with a non 0 code, or wrote anything to STDERR.
+ * Wrap a command to run it in a login shell, so that the user's profile (eg PATH changes) is loaded like in an interactive session
  */
-async function runExecCommand(
+function wrapInLoginShell(cmd: string): string {
+	return `exec "$SHELL" -l -c '${cmd.replaceAll("'", "'\\''")}'`
+}
+
+/**
+ * Run a command and capture its output.
+ * Only rejects if the command could not be run, or was aborted. A non 0 exit code or STDERR output is part of the result.
+ */
+async function captureExecCommand(
 	self: SSHInstance,
 	sshClient: ssh.Client,
 	cmd: string,
 	signal: AbortSignal,
-): Promise<void> {
+): Promise<CommandResult> {
 	return new Promise((resolve, reject) => {
 		signal.throwIfAborted()
 
@@ -57,15 +112,17 @@ async function runExecCommand(
 
 			const removeAbortListener = closeChannelOnAbort(stream, signal)
 
+			const stdout = new OutputCollector()
+			const stderr = new OutputCollector()
 			let exitCode: number | null | undefined
-			let stderr = ''
 			let streamError: Error | undefined
 
 			stream.stderr.on('data', (data: Buffer) => {
-				stderr += data.toString()
+				stderr.push(data)
 			})
 
 			stream.on('data', (data: Buffer) => {
+				stdout.push(data)
 				self.log('debug', data.toString())
 			})
 
@@ -85,17 +142,36 @@ async function runExecCommand(
 					reject(new Error('Aborted'))
 				} else if (streamError) {
 					reject(new Error(`Command "${cmd}" failed: ${streamError.message}`))
-				} else if (exitCode !== 0) {
-					const details = stderr ? `: ${formatStderr(stderr)}` : ''
-					reject(new Error(`Command "${cmd}" exited with code ${exitCode}${details}`))
-				} else if (stderr) {
-					reject(new Error(`Command "${cmd}" wrote to STDERR: ${formatStderr(stderr)}`))
 				} else {
-					resolve()
+					resolve({
+						stdout: stdout.toString(),
+						stderr: stderr.toString(),
+						exitCode: exitCode ?? null,
+					})
 				}
 			})
 		})
 	})
+}
+
+/**
+ * Run a single command, resolving once it has finished.
+ * Rejects if the command could not be run, exited with a non 0 code, or wrote anything to STDERR.
+ */
+async function runExecCommand(
+	self: SSHInstance,
+	sshClient: ssh.Client,
+	cmd: string,
+	signal: AbortSignal,
+): Promise<void> {
+	const result = await captureExecCommand(self, sshClient, cmd, signal)
+
+	if (result.exitCode !== 0) {
+		const details = result.stderr ? `: ${formatStderr(result.stderr)}` : ''
+		throw new Error(`Command "${cmd}" exited with code ${result.exitCode}${details}`)
+	} else if (result.stderr) {
+		throw new Error(`Command "${cmd}" wrote to STDERR: ${formatStderr(result.stderr)}`)
+	}
 }
 
 /**
@@ -201,6 +277,73 @@ export function updateActionDefinitions(self: SSHInstance): void {
 							: [],
 					)
 					if (failures.length) throw new Error(failures.join('\n'))
+				} catch (e) {
+					// an aborted action is not a command error, and companion ignores the thrown error
+					if (!context.signal.aborted) setCommandError(true)
+					throw e
+				}
+			},
+		},
+		execCommandWithResult: {
+			name: 'Execute SSH Command and get result',
+			description: 'Runs a command, and provides its output as the result of the action',
+			options: [
+				{
+					id: 'cmd',
+					type: 'textinput',
+					label: 'Command',
+					description: 'Multiple lines are run in order as a single script, and their combined output is returned.',
+					useVariables: true,
+					multiline: true,
+				},
+				{
+					id: 'resultType',
+					type: 'dropdown',
+					label: 'Result',
+					default: 'stdout',
+					choices: [
+						{ id: 'stdout', label: 'Output' },
+						{ id: 'full', label: 'Full result' },
+					],
+					description:
+						'Output: the text the command printed, the action fails if the command exits with a non 0 code.\n' +
+						'Full result: an object of `stdout`, `stderr` and `exitCode`, the action only fails if the command could not be run.',
+				},
+				{
+					id: 'loginShell',
+					type: 'checkbox',
+					label: 'Run as login shell',
+					default: false,
+					description:
+						"Load the user's profile before running the command, like an interactive session does. Use this if commands or PATH changes from your profile are missing.",
+				},
+			],
+			hasResult: true,
+			callback: async (event, context) => {
+				// make sure that we start our execution status as OK
+				setCommandError(false)
+
+				try {
+					const sshClient = getReadyClient()
+
+					// Companion resolves useVariables options before invoking the callback.
+					let cmd = String(event.options.cmd ?? '')
+					if (event.options.loginShell) cmd = wrapInLoginShell(cmd)
+
+					const result = await captureExecCommand(self, sshClient, cmd, context.signal)
+					result.stdout = trimTrailingNewline(result.stdout)
+					result.stderr = trimTrailingNewline(result.stderr)
+
+					if (result.exitCode !== 0 || result.stderr) setCommandError(true)
+
+					if (event.options.resultType === 'full') return result
+
+					if (result.exitCode !== 0) {
+						const details = result.stderr ? `: ${formatStderr(result.stderr)}` : ''
+						throw new Error(`Command exited with code ${result.exitCode}${details}`)
+					}
+
+					return result.stdout
 				} catch (e) {
 					// an aborted action is not a command error, and companion ignores the thrown error
 					if (!context.signal.aborted) setCommandError(true)

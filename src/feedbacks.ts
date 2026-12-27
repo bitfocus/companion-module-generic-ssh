@@ -14,7 +14,7 @@ export function updateFeedbackDefinitions(self: SSHInstance): void {
 			name: 'Command Error',
 			type: 'boolean',
 			description:
-				'Feedback that will activate when the last command(s) ran either returned a non 0 error code, or outputed any data to STDERR.',
+				'Active when the last command(s) run by any action of this connection failed, for example exited with a non 0 code or wrote to STDERR.',
 			defaultStyle: {
 				bgcolor: 0xff0000,
 				color: 0x000000,

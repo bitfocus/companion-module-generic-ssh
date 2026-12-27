@@ -1,6 +1,6 @@
 ## Generic SSH
 
-An SSH client for Companion V3
+An SSH client for Companion.
 
 ### Overview
 
@@ -8,52 +8,62 @@ This module can harness the power of SSH to allow you to do anything from config
 
 ### Configuration
 
-Configuration fields:
+- **Target Hostname/IP** (required): Hostname or IP address of the server to connect to.
+- **Target Port** (required): TCP port of the SSH server. Default is 22.
+- **Username** (required): Username to log in with.
+- **Password**: Password to log in with. Leave empty to use key-based authentication instead.
+- **Private Key file**: Full path to the private key file, on the machine running Companion. Only used when no password is set.
+- **Private Key passphrase**: Passphrase to decrypt the private key, if it is encrypted. Only shown once a private key file is set.
+- **Keepalive Interval (ms)**: How often to send keepalive messages, to stop the connection being closed when idle. Set to 0 to disable.
+- **Connection timeout (ms)**: How long to wait for the connection and login to complete before giving up. Increase this if the server is slow to ask for a password.
+- **Prefered Cipher Methods**: Prefer a type of cipher when negotiating with the server. Auto uses the default order, which works for most servers.
 
-- Target Hostname/IP (required): Hostname or IP address of the server to make a connection to.
-- Target Port (required): Destination TCP port to make the SSH connection to. (Default is TCP 22)
-- Username (required): Username to use to connect to the remote server.
-- Password (only used with password-based auth): Password to use to authenticate with the remote server.
-- Private Key file (key-based authentication): Full path on local system to the private key file. Note: This only used when you want to use key-based authentication instead of a password.
-- Private Key passphrase (key-based authentication): Passphrase to use to decrypt the private key (if private key encryption was used when the key was generated)
-- Keepalive Interval (in ms): Interval in ms to send ssh keepalive messages to ensure the connection doesn't close. Set to 0 to disable.
-- Handshake timeout (in ms): Timeout in milliseconds to wait for the SSH handshake to complete before timing out.
+The password and passphrase are stored as secrets by Companion, and are never written to the log.
 
-### Action Usage
+If the connection is lost, the module reconnects automatically, waiting a little longer after each failed attempt (up to 1 minute). If the login is rejected, it waits 5 minutes before trying again (up to 30 minutes), so that repeated failed logins don't get Companion blocked by the server. Saving the connection config tries again straight away.
 
-- Execute SSH Command (Legacy)
-  - This action is kept so that existing buttons keep working. For new buttons, use "Execute SSH Command and get result" instead.
-  - Allows for the execution of commands with the "Command Error" feedback
-    - The feedback will activate if the last command(s) ran from this action returned a non 0 exit code, or if the command(s) wrote anything to STDERR.
-  - Allows for asynchronous execution of multiple commands by putting each one on its own line.
-    - Asynchronous means that all of the commands will be executed roughly at the same time, and they will not wait for the previous command to finish executing before the next ones start executing.
-  - The action finishes once all of the commands have finished. If any of them fail, the action fails and the error is shown in the Companion log.
-  - You can see the output from the remote server in the debug log in Companion.
-- Execute SSH Command and get result
+### Actions
+
+- **Execute SSH Command and get result**
   - Runs a command, and provides its output as the result of the action. Choose where to store the result (such as a local or custom variable) in the action.
   - Multiple lines are run in order as a single script, so variables set on one line are available on the next, and the combined output is returned.
   - Result:
     - Output: the text the command printed to STDOUT, without the final line break. The action fails if the command exits with a non 0 code.
     - Full result: an object with `stdout`, `stderr` and `exitCode`, for example use `$(local:result).exitCode` in an expression. The action only fails if the command could not be run, so commands like `systemctl is-active` which use the exit code to report a state can still be used.
-  - Run as login shell: loads the user's profile before running the command, like an interactive session does. Enable this if commands or `PATH` changes from your profile are not found.
+  - Run as login shell: loads the user's profile before running the command, like an interactive session does. Enable this if commands or `PATH` changes from your profile are not found. This requires a unix style shell on the server.
   - Output is limited to 64KB.
-- Execute SSH Command in Shell Session (Advanced)
-  - Allows for the execution of commands within an interactive shell session.
-  - Allows for synchronous execution of multiple commands by putting each one on its own line.
-    - Synchronous means that all of the commands will be executed one at a time, right after the previous command finishes
-      - This is achieved by inserting an LF (newline) character between the commands when it is being fed into the shell session. This behaves similar to pasting multiple commands that are separated by newlines into a terminal emulator.
-      - When you run commands in a shell session, it will try to run the exit command last, which is written to the shell after an LF character. For some commands, this may not work, and your shell may stay open indefinitely. You can try to put `;exit` at the end of the command (or something similar, depending on which shell you are using) to exit the shell session after the execution of the other command(s).
-  - This is good for when you want to set environment variables before executing another command.
-    - Example:
-      ```
-      EXAMPLE_ENV_VAR=hello
-      echo $EXAMPLE_ENV_VAR
-      ```
-  - Unfortunately, the "Command Error" feedback is not supported for STDERR when using this action, as we can't capture STDERR using an interactive shell instance at this time. It should work for exit codes for the last command ran before the shell session terminates, though.
-  - You can see the output from the remote server in the debug log in Companion.
+- **Execute SSH Command in Shell Session (Advanced)**
+  - Runs the commands in an interactive shell session, like typing them into a terminal. Each line is run in order, after the previous one has finished.
+  - Use this for commands which need a terminal, or to answer a prompt from a command (see Limitations below).
+  - When the commands are done, `exit` is sent to close the session. For some commands this may not work, and the session may stay open. You can try putting `;exit` at the end of the command (or something similar, depending on your shell) to close the session.
+  - The action fails if the shell session exits with a non 0 code. STDERR can't be told apart from other output in a shell session, so it doesn't count as an error for this action.
+- **Execute SSH Command (Legacy)**
+  - This action is kept so that existing buttons keep working. For new buttons, use "Execute SSH Command and get result" instead.
+  - Each line is run as a separate command, and all of the commands are started at the same time, without waiting for each other.
+  - The action fails if any of the commands exit with a non 0 code, or write anything to STDERR.
+
+For all of the actions:
+
+- The action finishes once the command(s) have finished, so an action group set to wait will wait for the commands. If the action fails, the error is shown in the Companion log.
+- If the running actions are aborted, the command is stopped.
+- The output from the server is written to the debug log.
+
+### Feedbacks
+
+- **Command Error**: Active when the last command(s) run by any action of this connection failed, for example exited with a non 0 code or wrote to STDERR.
+
+### Variables
+
+- **Command Error** (`returnedError`): `true` when the last command(s) run by any action of this connection failed, otherwise `false`.
 
 ### Limitations
 
-- Using commands that require interactive keyboard input or prompts are not officially supported.
-  - You can use the "Execute SSH Command in Shell Session (Advanced)" action and append a response to a prompt of the previous command, for example by putting `Y` on the line after `apt-get install examplepackage`, however if the command does not have a prompt as expected, or has more prompts than expected, then you may run into issues, such as the shell session staying active indefinitely. The best way around this is to see if the given command has an enviroment variable or an option to accept prompts by default, for example: `apt-get install examplepackage -y`. NOTE: only the "Execute SSH Command in Shell Session (Advanced)" action supports the use of environent variables.
-  - Given the above limitation on prompts, using the "sudo" command on some systems may cause issues if it prompts for a sudo password. It is recommended to authenticate as a user that has permission to perform the desired commands without any prompts.
+- Commands that require interactive keyboard input or prompts are not officially supported.
+  - You can use the "Execute SSH Command in Shell Session (Advanced)" action and answer a prompt from the previous command, for example by putting `Y` on the line after `apt-get install examplepackage`. However, if the command does not prompt as expected, or prompts more than expected, the shell session may stay open indefinitely. Where possible, use an option to accept prompts by default instead, for example `apt-get install examplepackage -y`.
+  - For the same reason, using `sudo` may cause problems if it prompts for a password. It is recommended to log in as a user that has permission to run the commands without any prompts.
+
+### Troubleshooting
+
+- **Timed out while waiting for handshake**: the connection and login didn't complete within the Connection timeout. Some servers are slow to ask for a password, often because they look up the hostname of the client (`UseDNS` in the OpenSSH server config). Increase the Connection timeout, for example to 60000.
+- **The server can be reached from a terminal, but not from Companion on macOS**: macOS may be blocking Companion from accessing the local network. Check that Companion is allowed under System Settings → Privacy & Security → Local Network.
+- **Debug logs**: the connection logs details of the connection and login at the debug level, which can help to find the cause of a problem.

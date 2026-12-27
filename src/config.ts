@@ -85,9 +85,10 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 	{
 		type: 'number',
 		id: 'handshakeCompleteTimeout',
-		label: 'Handshake timeout (ms)',
+		label: 'Connection timeout (ms)',
 		width: 6,
-		description: 'How long to wait for the SSH handshake to complete before giving up',
+		description:
+			'How long to wait for the connection and login to complete before giving up. Increase this if the server is slow to ask for a password',
 		min: 10,
 		max: 600_000,
 		default: DEFAULT_HANDSHAKE_TIMEOUT,

@@ -1,7 +1,9 @@
-/node_modules
-.pkg
-pkg.tgz
+node_modules/
+package-lock.json
 /pkg
-DEBUG-PACKAGED
+/*.tgz
+/dist
+DEBUG-*
+/.yarn
+/.vscode
 .DS_Store
-*test*

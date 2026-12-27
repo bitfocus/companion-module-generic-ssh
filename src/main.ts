@@ -30,6 +30,10 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 
 	sshClient?: ssh.Client
 	sshReady = false
+	/** How many reconnects have been attempted since the last successful connection */
+	reconnectAttempts = 0
+	/** Whether the queued reconnect is for an authentication failure */
+	reconnectIsAuthFailure = false
 
 	constructor(internal: unknown) {
 		super(internal)
@@ -52,13 +56,31 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 		}
 	}
 
-	queueReconnect(): void {
-		this.clearReconnectTimer()
+	/**
+	 * Queue a reconnect, with an exponential backoff between attempts.
+	 * If a reconnect is already queued, this does nothing, so that multiple events for the same failure only count once.
+	 */
+	queueReconnect(isAuthFailure = false): void {
+		if (this.reconnectTimer !== undefined) {
+			// an auth failure needs the longer delay, even if a reconnect was already queued for the same failure
+			if (!isAuthFailure || this.reconnectIsAuthFailure) return
+			this.clearReconnectTimer()
+			this.reconnectAttempts = Math.max(0, this.reconnectAttempts - 1)
+		}
+		this.reconnectIsAuthFailure = isAuthFailure
+
+		const [minDelay, maxDelay] = isAuthFailure
+			? [Constants.AUTH_RETRY_MIN_DELAY_MS, Constants.AUTH_RETRY_MAX_DELAY_MS]
+			: [Constants.RECONNECT_MIN_DELAY_MS, Constants.RECONNECT_MAX_DELAY_MS]
+		const delay = Math.min(minDelay * 2 ** Math.min(this.reconnectAttempts, 16), maxDelay)
+		this.reconnectAttempts++
+
+		this.log('info', `Reconnecting in ${Math.round(delay / 1000)}s`)
 
 		this.reconnectTimer = setTimeout(() => {
 			this.reconnectTimer = undefined
 			this.initSSH()
-		}, Constants.RECONNECT_INVERVAL_MS)
+		}, delay)
 	}
 
 	destroySSH(): void {
@@ -145,8 +167,13 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 			if (!isCurrent()) return
 			this.log('error', 'Server connection error: ' + err)
 			this.sshReady = false
-			this.updateStatus(InstanceStatus.ConnectionFailure)
-			this.queueReconnect()
+			const isAuthFailure = err.level === 'client-authentication'
+			if (isAuthFailure) {
+				this.updateStatus(InstanceStatus.AuthenticationFailure, err.message)
+			} else {
+				this.updateStatus(InstanceStatus.ConnectionFailure, err.message)
+			}
+			this.queueReconnect(isAuthFailure)
 		})
 
 		sshClient.on('end', () => {
@@ -177,6 +204,7 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 			// once we recieve a ready event, we are authenticated and ready to go.
 			this.log('debug', 'Server connection ready!')
 			this.sshReady = true
+			this.reconnectAttempts = 0
 			this.updateStatus(InstanceStatus.Ok)
 		})
 
@@ -234,6 +262,7 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 	async configUpdated(config: SSHConfig, secrets: SSHSecrets): Promise<void> {
 		this.config = config
 		this.secrets = secrets
+		this.reconnectAttempts = 0 // the config may have fixed the problem, so try again straight away
 		this.initSSH() // restart SSH connection when the config is updated
 	}
 

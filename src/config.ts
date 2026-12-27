@@ -7,10 +7,13 @@ export enum Ciphers {
 	AES128 = 3,
 }
 
+export type AuthMode = 'password' | 'privatekey' | 'keyfile'
+
 export type SSHConfig = {
 	host: string
 	port: number
 	username: string
+	authMode: AuthMode
 	privatekeypath: string
 	keepaliveInterval: number
 	handshakeCompleteTimeout: number
@@ -19,6 +22,7 @@ export type SSHConfig = {
 
 export type SSHSecrets = {
 	password: string
+	privateKey: string
 	passphrase: string
 }
 
@@ -50,19 +54,39 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		width: 6,
 	},
 	{
+		type: 'dropdown',
+		id: 'authMode',
+		label: 'Authentication',
+		width: 6,
+		default: 'password',
+		choices: [
+			{ id: 'password', label: 'Password' },
+			{ id: 'privatekey', label: 'Private Key' },
+			{ id: 'keyfile', label: 'Private Key file' },
+		],
+	},
+	{
 		type: 'secret-text',
 		id: 'password',
 		label: 'Password',
 		width: 6,
-		description: 'Leave empty to use key-based authentication',
+		isVisibleExpression: `$(options:authMode) == 'password'`,
+	},
+	{
+		type: 'secret-text',
+		id: 'privateKey',
+		label: 'Private Key',
+		width: 6,
+		description: 'Paste the contents of the private key file, including the BEGIN and END lines',
+		isVisibleExpression: `$(options:authMode) == 'privatekey'`,
 	},
 	{
 		type: 'textinput',
 		id: 'privatekeypath',
 		label: 'Private Key file',
 		width: 6,
-		description:
-			'Full path to the private key file on the machine running Companion. Only used when no password is set',
+		description: 'Full path to the private key file, on the machine running Companion',
+		isVisibleExpression: `$(options:authMode) == 'keyfile'`,
 	},
 	{
 		type: 'secret-text',
@@ -70,7 +94,7 @@ export const ConfigFields: SomeCompanionConfigField[] = [
 		label: 'Private Key passphrase',
 		width: 6,
 		description: 'Only needed if the private key is encrypted',
-		isVisibleExpression: `$(options:privatekeypath) != ''`,
+		isVisibleExpression: `$(options:authMode) == 'privatekey' || $(options:authMode) == 'keyfile'`,
 	},
 	{
 		type: 'number',

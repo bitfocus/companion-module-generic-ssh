@@ -3,6 +3,7 @@ import {
 	DEFAULT_HANDSHAKE_TIMEOUT,
 	DEFAULT_KEEPALIVE_INTERVAL,
 	DEFAULT_PORT,
+	type AuthMode,
 	type SSHConfig,
 	type SSHSecrets,
 } from './config.js'
@@ -62,6 +63,7 @@ const moveCredentialsToSecrets: CompanionStaticUpgradeScript<SSHConfig, SSHSecre
 			...props.secrets,
 			password: typeof password === 'string' ? password : (props.secrets?.password ?? ''),
 			passphrase: typeof passphrase === 'string' ? passphrase : (props.secrets?.passphrase ?? ''),
+			privateKey: props.secrets?.privateKey ?? '',
 		},
 		updatedActions: [],
 		updatedFeedbacks: [],
@@ -97,8 +99,28 @@ const convertCommandsToMultiline: CompanionStaticUpgradeScript<SSHConfig, SSHSec
 	return { updatedConfig: null, updatedActions, updatedFeedbacks: [] }
 }
 
+/**
+ * The authentication method used to be chosen based on which fields were filled in. It is now an explicit choice.
+ */
+const addAuthMode: CompanionStaticUpgradeScript<SSHConfig, SSHSecrets> = (_context, props) => {
+	if (!props.config) {
+		return { updatedConfig: null, updatedActions: [], updatedFeedbacks: [] }
+	}
+
+	// a password was always preferred over a key file
+	let authMode: AuthMode = 'password'
+	if (!props.secrets?.password && props.config.privatekeypath) authMode = 'keyfile'
+
+	return {
+		updatedConfig: { ...props.config, authMode },
+		updatedActions: [],
+		updatedFeedbacks: [],
+	}
+}
+
 export const UpgradeScripts: CompanionStaticUpgradeScript<SSHConfig, SSHSecrets>[] = [
 	convertNumericConfigFields,
 	moveCredentialsToSecrets,
 	convertCommandsToMultiline,
+	addAuthMode,
 ]

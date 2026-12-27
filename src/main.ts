@@ -13,6 +13,7 @@ import { updateFeedbackDefinitions, type FeedbacksSchema } from './feedbacks.js'
 import { initVariables, type VariablesSchema } from './variables.js'
 import { createAlgorithmsObjectForSSH2 } from './algorithms.js'
 import { UpgradeScripts } from './upgrades.js'
+import { normalisePrivateKey } from './privateKey.js'
 import * as Constants from './constants.js'
 import ssh from 'ssh2'
 import fs from 'fs'
@@ -113,8 +114,6 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 		this.destroySSH()
 
 		const config = this.config
-		const password = this.secrets?.password || undefined
-		const passphrase = this.secrets?.passphrase || undefined
 		if (!config?.host) {
 			this.updateStatus(InstanceStatus.BadConfig, 'No host configured')
 			return
@@ -127,21 +126,33 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 		// ignore any events from a client that has since been replaced or destroyed
 		const isCurrent = () => this.sshClient === sshClient
 
-		let loadedPrivateKey: string | undefined
-		// we will enable key-based authentication and load the key from the filepath if there is no password present
-		if (!password) {
-			if (config.privatekeypath) {
-				try {
-					// since we are configured to use key-based authentication, we will configure the client config to do so.
-					loadedPrivateKey = fs.readFileSync(config.privatekeypath, 'utf8')
-					this.log('debug', 'private-key file loaded successfully!')
-				} catch (err) {
-					this.log('error', 'private-key file load error: ' + err)
+		const authMode = config.authMode ?? 'password'
+		let password: string | undefined
+		let privateKey: string | undefined
+		switch (authMode) {
+			case 'privatekey':
+				privateKey = this.secrets?.privateKey ? normalisePrivateKey(this.secrets.privateKey) : undefined
+				if (!privateKey) this.log('warn', 'No private key configured')
+				break
+			case 'keyfile':
+				if (config.privatekeypath) {
+					try {
+						privateKey = fs.readFileSync(config.privatekeypath, 'utf8')
+						this.log('debug', 'Private key file loaded')
+					} catch (err) {
+						this.log('error', 'Failed to load private key file: ' + err)
+					}
+				} else {
+					this.log('warn', 'No private key file configured')
 				}
-			} else {
-				this.log('warn', 'No password or private-key file configured')
-			}
+				break
+			case 'password':
+			default:
+				password = this.secrets?.password || undefined
+				if (!password) this.log('warn', 'No password configured')
+				break
 		}
+		const passphrase = (privateKey && this.secrets?.passphrase) || undefined
 
 		// setup the needed parameters for the SSH client connection
 		const clientConfig: ssh.ConnectConfig = {
@@ -149,10 +160,11 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			port: toNumberOr(config.port, DEFAULT_PORT),
 			username: config.username,
 			password,
-			privateKey: loadedPrivateKey,
+			privateKey,
 			passphrase,
 			keepaliveInterval: toNumberOr(config.keepaliveInterval, DEFAULT_KEEPALIVE_INTERVAL),
-			tryKeyboard: true,
+			// some servers only accept a password through keyboard-interactive authentication
+			tryKeyboard: authMode === 'password',
 			algorithms: createAlgorithmsObjectForSSH2(config),
 			readyTimeout: toNumberOr(config.handshakeCompleteTimeout, DEFAULT_HANDSHAKE_TIMEOUT),
 			debug: (debugStr) => {
@@ -242,7 +254,7 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 		this.log(
 			'debug',
 			`Connecting to ${clientConfig.username ?? ''}@${clientConfig.host}:${clientConfig.port} ` +
-				`using ${password ? 'password' : loadedPrivateKey ? 'private-key' : 'no'} authentication ` +
+				`using ${authMode} authentication ` +
 				`(keepalive: ${clientConfig.keepaliveInterval}ms, handshake timeout: ${clientConfig.readyTimeout}ms, ` +
 				`cipher: ${Ciphers[config.preferedCipher] ?? config.preferedCipher})`,
 		)

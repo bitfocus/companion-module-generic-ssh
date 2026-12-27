@@ -18,6 +18,8 @@ import * as Constants from './constants.js'
 import ssh from 'ssh2'
 import fs from 'fs'
 
+type ReconnectReason = 'connection' | 'auth' | 'config'
+
 function toNumberOr(value: unknown, fallback: number): number {
 	const num = Number(value)
 	return Number.isFinite(num) ? num : fallback
@@ -43,8 +45,8 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 	sshReady = false
 	/** How many reconnects have been attempted since the last successful connection */
 	reconnectAttempts = 0
-	/** Whether the queued reconnect is for an authentication failure */
-	reconnectIsAuthFailure = false
+	/** Why the queued reconnect is happening */
+	reconnectReason: ReconnectReason | undefined
 
 	constructor(internal: unknown) {
 		super(internal)
@@ -70,21 +72,28 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 	/**
 	 * Queue a reconnect, with an exponential backoff between attempts.
 	 * If a reconnect is already queued, this does nothing, so that multiple events for the same failure only count once.
+	 * Except that a connection failure is replaced by an authentication or config failure, as those need the longer delay.
 	 */
-	queueReconnect(isAuthFailure = false): void {
+	queueReconnect(reason: ReconnectReason = 'connection'): void {
 		if (this.reconnectTimer !== undefined) {
-			// an auth failure needs the longer delay, even if a reconnect was already queued for the same failure
-			if (!isAuthFailure || this.reconnectIsAuthFailure) return
+			if (reason === 'connection' || reason === this.reconnectReason) return
 			this.clearReconnectTimer()
-			this.reconnectAttempts = Math.max(0, this.reconnectAttempts - 1)
+			if (this.reconnectReason !== 'config') this.reconnectAttempts = Math.max(0, this.reconnectAttempts - 1)
 		}
-		this.reconnectIsAuthFailure = isAuthFailure
+		this.reconnectReason = reason
 
-		const [minDelay, maxDelay] = isAuthFailure
-			? [Constants.AUTH_RETRY_MIN_DELAY_MS, Constants.AUTH_RETRY_MAX_DELAY_MS]
-			: [Constants.RECONNECT_MIN_DELAY_MS, Constants.RECONNECT_MAX_DELAY_MS]
-		const delay = Math.min(minDelay * 2 ** Math.min(this.reconnectAttempts, 16), maxDelay)
-		this.reconnectAttempts++
+		let delay: number
+		if (reason === 'config') {
+			// a config problem won't be helped by backing off, so poll at a steady rate
+			delay = Constants.CONFIG_RETRY_DELAY_MS
+		} else {
+			const [minDelay, maxDelay] =
+				reason === 'auth'
+					? [Constants.AUTH_RETRY_MIN_DELAY_MS, Constants.AUTH_RETRY_MAX_DELAY_MS]
+					: [Constants.RECONNECT_MIN_DELAY_MS, Constants.RECONNECT_MAX_DELAY_MS]
+			delay = Math.min(minDelay * 2 ** Math.min(this.reconnectAttempts, 16), maxDelay)
+			this.reconnectAttempts++
+		}
 
 		this.log('info', `Reconnecting in ${Math.round(delay / 1000)}s`)
 
@@ -92,6 +101,16 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			this.reconnectTimer = undefined
 			this.initSSH()
 		}, delay)
+	}
+
+	/**
+	 * Report a problem with the config, which means a connection can't be attempted.
+	 * This is retried slowly, as the problem may be fixed without the config changing
+	 */
+	reportBadConfig(message: string): void {
+		this.log('error', message)
+		this.updateStatus(InstanceStatus.BadConfig, message)
+		this.queueReconnect('config')
 	}
 
 	destroySSH(): void {
@@ -119,31 +138,28 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			return
 		}
 
-		// create the ssh connection
-		const sshClient = new ssh.Client()
-		this.sshClient = sshClient
-
-		// ignore any events from a client that has since been replaced or destroyed
-		const isCurrent = () => this.sshClient === sshClient
-
 		const authMode = config.authMode ?? 'password'
 		let password: string | undefined
 		let privateKey: string | undefined
 		switch (authMode) {
 			case 'privatekey':
 				privateKey = this.secrets?.privateKey ? normalisePrivateKey(this.secrets.privateKey) : undefined
-				if (!privateKey) this.log('warn', 'No private key configured')
+				if (!privateKey) {
+					this.reportBadConfig('No private key configured')
+					return
+				}
 				break
 			case 'keyfile':
-				if (config.privatekeypath) {
-					try {
-						privateKey = fs.readFileSync(config.privatekeypath, 'utf8')
-						this.log('debug', 'Private key file loaded')
-					} catch (err) {
-						this.log('error', 'Failed to load private key file: ' + err)
-					}
-				} else {
-					this.log('warn', 'No private key file configured')
+				if (!config.privatekeypath) {
+					this.reportBadConfig('No private key file configured')
+					return
+				}
+				try {
+					privateKey = fs.readFileSync(config.privatekeypath, 'utf8')
+					this.log('debug', 'Private key file loaded')
+				} catch (err) {
+					this.reportBadConfig(`Failed to load private key file: ${err instanceof Error ? err.message : String(err)}`)
+					return
 				}
 				break
 			case 'password':
@@ -153,6 +169,13 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 				break
 		}
 		const passphrase = (privateKey && this.secrets?.passphrase) || undefined
+
+		// create the ssh connection
+		const sshClient = new ssh.Client()
+		this.sshClient = sshClient
+
+		// ignore any events from a client that has since been replaced or destroyed
+		const isCurrent = () => this.sshClient === sshClient
 
 		// setup the needed parameters for the SSH client connection
 		const clientConfig: ssh.ConnectConfig = {
@@ -176,13 +199,12 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 		// we really can't do this interactively, so we will need to put the module into an error state and try again.
 		sshClient.on('change password', (message) => {
 			if (!isCurrent()) return
-			this.log(
-				'error',
-				'Server requests that you change your password, please do this manually and try the module again in Companion: ' +
-					message,
-			)
-			this.sshReady = false
-			this.updateStatus(InstanceStatus.ConnectionFailure)
+			const errorMessage = 'Server requests that you change your password, please do this manually: ' + message
+			this.log('error', errorMessage)
+			// this can't be done here, so give up on this connection rather than waiting for the login to time out
+			this.destroySSH()
+			this.updateStatus(InstanceStatus.AuthenticationFailure, errorMessage)
+			this.queueReconnect('auth')
 		})
 
 		sshClient.on('error', (err) => {
@@ -195,14 +217,24 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			} else {
 				this.updateStatus(InstanceStatus.ConnectionFailure, err.message)
 			}
-			this.queueReconnect(isAuthFailure)
+			this.queueReconnect(isAuthFailure ? 'auth' : 'connection')
 		})
 
 		sshClient.on('end', () => {
 			if (!isCurrent()) return
 			this.log('error', 'Server ended connection')
 			this.sshReady = false
-			this.updateStatus(InstanceStatus.Disconnected)
+			// don't replace the status of a failure which has already been reported, such as a failed login
+			if (this.reconnectTimer === undefined) this.updateStatus(InstanceStatus.Disconnected)
+			this.queueReconnect()
+		})
+
+		sshClient.on('close', () => {
+			if (!isCurrent()) return
+			// usually follows 'end' or 'error', but not always. queueReconnect ignores this if a reconnect is already queued
+			this.log('debug', 'Server connection closed')
+			this.sshReady = false
+			if (this.reconnectTimer === undefined) this.updateStatus(InstanceStatus.Disconnected)
 			this.queueReconnect()
 		})
 
@@ -255,7 +287,7 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			'debug',
 			`Connecting to ${clientConfig.username ?? ''}@${clientConfig.host}:${clientConfig.port} ` +
 				`using ${authMode} authentication ` +
-				`(keepalive: ${clientConfig.keepaliveInterval}ms, handshake timeout: ${clientConfig.readyTimeout}ms, ` +
+				`(keepalive: ${clientConfig.keepaliveInterval}ms, connection timeout: ${clientConfig.readyTimeout}ms, ` +
 				`cipher: ${Ciphers[config.preferedCipher] ?? config.preferedCipher})`,
 		)
 
@@ -265,9 +297,9 @@ export default class SSHInstance extends InstanceBase<ModuleSchema> {
 			// initiate the SSH client connection
 			sshClient.connect(clientConfig)
 		} catch (err) {
-			this.log('error', 'initiating connection failed, error: ' + err)
-			this.updateStatus(InstanceStatus.ConnectionFailure)
-			this.queueReconnect()
+			// ssh2 throws for problems with the config, such as a private key which can't be parsed or a missing username
+			this.destroySSH()
+			this.reportBadConfig(`Invalid connection config: ${err instanceof Error ? err.message : String(err)}`)
 		}
 	}
 

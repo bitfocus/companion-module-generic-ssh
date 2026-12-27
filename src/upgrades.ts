@@ -1,12 +1,5 @@
 import type { CompanionMigrationAction, CompanionStaticUpgradeScript } from '@companion-module/base'
-import {
-	DEFAULT_HANDSHAKE_TIMEOUT,
-	DEFAULT_KEEPALIVE_INTERVAL,
-	DEFAULT_PORT,
-	type AuthMode,
-	type SSHConfig,
-	type SSHSecrets,
-} from './config.js'
+import { DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_PORT, type AuthMode, type SSHConfig, type SSHSecrets } from './config.js'
 
 function toNumber(value: unknown, fallback: number): number {
 	if (typeof value === 'number') return Number.isFinite(value) ? value : fallback
@@ -32,7 +25,8 @@ const convertNumericConfigFields: CompanionStaticUpgradeScript<SSHConfig, SSHSec
 		updatedConfig: {
 			...props.config,
 			port: toNumber(oldConfig.port, DEFAULT_PORT),
-			keepaliveInterval: toNumber(oldConfig.keepaliveInterval, DEFAULT_KEEPALIVE_INTERVAL),
+			// an empty value used to mean disabled
+			keepaliveInterval: toNumber(oldConfig.keepaliveInterval, 0),
 			handshakeCompleteTimeout: toNumber(oldConfig.handshakeCompleteTimeout, DEFAULT_HANDSHAKE_TIMEOUT),
 		},
 		updatedActions: [],

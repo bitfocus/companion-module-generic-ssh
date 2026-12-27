@@ -16,7 +16,7 @@ This module can harness the power of SSH to allow you to do anything from config
   - Private Key: log in with a key pasted into the **Private Key** field. Paste the whole contents of the key file, including the `BEGIN` and `END` lines.
   - Private Key file: log in with the key in the **Private Key file**, given as the full path to the file on the machine running Companion.
 - **Private Key passphrase**: Passphrase to decrypt the private key, if it is encrypted.
-- **Keepalive Interval (ms)**: How often to send keepalive messages, to stop the connection being closed when idle. Set to 0 to disable.
+- **Keepalive Interval (ms)**: How often to send keepalive messages, to stop the connection being closed when idle, and to notice when the connection has dropped. Default is 10000 for new connections. Set to 0 to disable.
 - **Connection timeout (ms)**: How long to wait for the connection and login to complete before giving up. Increase this if the server is slow to ask for a password.
 - **Prefered Cipher Methods**: Prefer a type of cipher when negotiating with the server. Auto uses the default order, which works for most servers.
 
@@ -24,7 +24,7 @@ The password, private key and passphrase are stored as secrets by Companion, and
 
 Older encrypted RSA keys (which have `Proc-Type` and `DEK-Info` lines after the `BEGIN` line) can't be pasted into the Private Key field. Use the Private Key file option for these instead.
 
-If the connection is lost, the module reconnects automatically, waiting a little longer after each failed attempt (up to 1 minute). If the login is rejected, it waits 5 minutes before trying again (up to 30 minutes), so that repeated failed logins don't get Companion blocked by the server. Saving the connection config tries again straight away.
+If the connection is lost, the module reconnects automatically, waiting a little longer after each failed attempt (up to 1 minute). If the login is rejected, it waits 5 minutes before trying again (up to 30 minutes), so that repeated failed logins don't get Companion blocked by the server. If the config can't be used, such as a private key file which can't be read, it tries again every 30 seconds. Saving the connection config tries again straight away.
 
 ### Actions
 

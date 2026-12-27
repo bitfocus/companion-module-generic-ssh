@@ -1,5 +1,5 @@
 import type ssh from 'ssh2'
-import { CMD_ERROR_FEEDBACK_NAME, CMD_ERROR_VAR_NAME } from './constants.js'
+import { CMD_ERROR_FEEDBACK_NAME, CMD_ERROR_VAR_NAME, COMMAND_START_TIMEOUT_MS } from './constants.js'
 import type SSHInstance from './main.js'
 
 export type ActionsSchema = {
@@ -81,6 +81,42 @@ function wrapInLoginShell(cmd: string): string {
 	return `exec "$SHELL" -l -c '${cmd.replaceAll("'", "'\\''")}'`
 }
 
+/**
+ * Open a channel, giving up if the server doesn't respond in time.
+ * Without this, a connection which has silently dropped would leave the channel waiting until the socket times out.
+ * `setup` is called as soon as the channel is open, before anything else can run, so that no events from it are missed.
+ */
+async function openChannel<T>(
+	description: string,
+	open: (callback: (err: Error | undefined, stream: ssh.ClientChannel) => void) => void,
+	setup: (stream: ssh.ClientChannel) => T,
+): Promise<T> {
+	return new Promise((resolve, reject) => {
+		let settled = false
+
+		const timeout = setTimeout(() => {
+			settled = true
+			reject(new Error(`${description} did not start within ${COMMAND_START_TIMEOUT_MS / 1000}s`))
+		}, COMMAND_START_TIMEOUT_MS)
+
+		open((err, stream) => {
+			clearTimeout(timeout)
+			if (settled) {
+				// it has already been given up on
+				if (!err) stream.close()
+				return
+			}
+			settled = true
+
+			if (err) {
+				reject(new Error(`${description} failed to start: ${err.message}`))
+			} else {
+				resolve(setup(stream))
+			}
+		})
+	})
+}
+
 /** A command which has been started */
 type StartedCommand = {
 	stream: ssh.ClientChannel
@@ -93,15 +129,12 @@ type StartedCommand = {
  * Rejects if the command could not be started.
  */
 async function startExecCommand(self: SSHInstance, sshClient: ssh.Client, cmd: string): Promise<StartedCommand> {
-	return new Promise((resolve, reject) => {
-		self.log('debug', 'Executing command: ' + cmd)
+	self.log('debug', 'Executing command: ' + cmd)
 
-		sshClient.exec(cmd, (err, stream) => {
-			if (err) {
-				reject(new Error(`Command "${cmd}" failed to start: ${err.message}`))
-				return
-			}
-
+	return openChannel(
+		`Command "${cmd}"`,
+		(callback) => sshClient.exec(cmd, callback),
+		(stream) => {
 			// attach the listeners straight away, so that no output is missed
 			const done = new Promise<CommandResult>((resolveDone, rejectDone) => {
 				const stdout = new OutputCollector()
@@ -141,9 +174,12 @@ async function startExecCommand(self: SSHInstance, sshClient: ssh.Client, cmd: s
 				})
 			})
 
-			resolve({ stream, done })
-		})
-	})
+			// Nothing is sent to the command's input, so close it. Otherwise a command which reads its input would wait forever
+			stream.end()
+
+			return { stream, done }
+		},
+	)
 }
 
 /**
@@ -198,13 +234,10 @@ async function startShellCommands(
 	cmds: string,
 	onFailure: (message: string) => void,
 ): Promise<void> {
-	return new Promise((resolve, reject) => {
-		sshClient.shell((err, stream) => {
-			if (err) {
-				reject(new Error(`Failed to open shell session: ${err.message}`))
-				return
-			}
-
+	return openChannel(
+		'Shell session',
+		(callback) => sshClient.shell(callback),
+		(stream) => {
 			let streamError: Error | undefined
 
 			stream
@@ -229,10 +262,8 @@ async function startShellCommands(
 
 			self.log('debug', 'Executing commands: ' + input)
 			stream.end(input)
-
-			resolve()
-		})
-	})
+		},
+	)
 }
 
 export function updateActionDefinitions(self: SSHInstance): void {
@@ -365,6 +396,7 @@ export function updateActionDefinitions(self: SSHInstance): void {
 
 					// Companion resolves useVariables options before invoking the callback.
 					let cmd = String(event.options.cmd ?? '')
+					if (!cmd.trim()) throw new Error('No command to execute')
 					if (event.options.loginShell) cmd = wrapInLoginShell(cmd)
 
 					if (event.options.wait === false) {

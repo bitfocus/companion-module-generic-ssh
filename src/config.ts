@@ -27,7 +27,8 @@ export type SSHSecrets = {
 }
 
 export const DEFAULT_PORT = 22
-export const DEFAULT_KEEPALIVE_INTERVAL = 0
+/** Send keepalives by default, so that a connection which has silently dropped is noticed */
+export const DEFAULT_KEEPALIVE_INTERVAL = 10_000
 export const DEFAULT_HANDSHAKE_TIMEOUT = 20000
 
 export const ConfigFields: SomeCompanionConfigField[] = [

@@ -78,17 +78,18 @@ const convertCommandsToMultiline: CompanionStaticUpgradeScript<SSHConfig, SSHSec
 	for (const action of props.actions) {
 		if (action.actionId !== 'execCommand' && action.actionId !== 'shellCommand') continue
 
+		// only plain values need converting, expressions were not possible with the old single line input
 		const cmd = action.options.cmd
-		if (typeof cmd !== 'string') continue
+		if (!cmd || cmd.isExpression || typeof cmd.value !== 'string') continue
 
-		const newCmd = cmd
+		const newCmd = cmd.value
 			// `\n` not preceeded by a backslash is a line break
 			.replace(/(?<!\\)\\n/g, '\n')
 			// `\\n` is a literal `\n`
 			.replace(/\\\\n/g, '\\n')
 
-		if (newCmd !== cmd) {
-			action.options.cmd = newCmd
+		if (newCmd !== cmd.value) {
+			action.options.cmd = { isExpression: false, value: newCmd }
 			updatedActions.push(action)
 		}
 	}

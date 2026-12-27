@@ -7,10 +7,10 @@ import {
 	type SSHConfig,
 	type SSHSecrets,
 } from './config.js'
-import { InstanceBase, runEntrypoint, InstanceStatus, type SomeCompanionConfigField } from '@companion-module/base'
-import { updateActionDefinitions } from './actions.js'
-import { updateFeedbackDefinitions } from './feedbacks.js'
-import { initVariables } from './variables.js'
+import { InstanceBase, InstanceStatus, type SomeCompanionConfigField } from '@companion-module/base'
+import { updateActionDefinitions, type ActionsSchema } from './actions.js'
+import { updateFeedbackDefinitions, type FeedbacksSchema } from './feedbacks.js'
+import { initVariables, type VariablesSchema } from './variables.js'
 import { createAlgorithmsObjectForSSH2 } from './algorithms.js'
 import { UpgradeScripts } from './upgrades.js'
 import * as Constants from './constants.js'
@@ -22,7 +22,17 @@ function toNumberOr(value: unknown, fallback: number): number {
 	return Number.isFinite(num) ? num : fallback
 }
 
-export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
+export type ModuleSchema = {
+	config: SSHConfig
+	secrets: SSHSecrets
+	actions: ActionsSchema
+	feedbacks: FeedbacksSchema
+	variables: VariablesSchema
+}
+
+export { UpgradeScripts }
+
+export default class SSHInstance extends InstanceBase<ModuleSchema> {
 	config: SSHConfig | undefined
 	secrets: SSHSecrets | undefined
 
@@ -283,5 +293,3 @@ export class SSHInstance extends InstanceBase<SSHConfig, SSHSecrets> {
 		initVariables(this)
 	}
 }
-
-runEntrypoint(SSHInstance, UpgradeScripts)

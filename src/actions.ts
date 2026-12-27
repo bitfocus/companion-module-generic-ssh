@@ -1,10 +1,120 @@
+import type ssh from 'ssh2'
 import { CMD_ERROR_FEEDBACK_NAME, CMD_ERROR_VAR_NAME } from './constants.js'
 import type { SSHInstance } from './main.js'
+
+/** Limit how much of STDERR gets put into an error message */
+const MAX_STDERR_LENGTH = 500
+
+function formatStderr(stderr: string): string {
+	const trimmed = stderr.trim()
+	if (trimmed.length <= MAX_STDERR_LENGTH) return trimmed
+	return trimmed.slice(0, MAX_STDERR_LENGTH) + '…'
+}
+
+/**
+ * Run a single command, resolving once it has finished.
+ * Rejects if the command could not be run, exited with a non 0 code, or wrote anything to STDERR.
+ */
+async function runExecCommand(self: SSHInstance, sshClient: ssh.Client, cmd: string): Promise<void> {
+	return new Promise((resolve, reject) => {
+		self.log('debug', 'Executing command: ' + cmd)
+
+		sshClient.exec(cmd, (err, stream) => {
+			if (err) {
+				reject(new Error(`Command "${cmd}" failed to start: ${err.message}`))
+				return
+			}
+
+			let exitCode: number | null | undefined
+			let stderr = ''
+			let streamError: Error | undefined
+
+			stream.stderr.on('data', (data: Buffer) => {
+				stderr += data.toString()
+			})
+
+			stream.on('data', (data: Buffer) => {
+				self.log('debug', data.toString())
+			})
+
+			stream.on('exit', (code: number | null) => {
+				exitCode = code
+			})
+
+			stream.on('error', (e: Error) => {
+				streamError = e
+			})
+
+			stream.on('close', (code?: number | null) => {
+				exitCode ??= code
+
+				if (streamError) {
+					reject(new Error(`Command "${cmd}" failed: ${streamError.message}`))
+				} else if (exitCode !== 0) {
+					const details = stderr ? `: ${formatStderr(stderr)}` : ''
+					reject(new Error(`Command "${cmd}" exited with code ${exitCode}${details}`))
+				} else if (stderr) {
+					reject(new Error(`Command "${cmd}" wrote to STDERR: ${formatStderr(stderr)}`))
+				} else {
+					resolve()
+				}
+			})
+		})
+	})
+}
+
+/**
+ * Run the commands in an interactive shell session, resolving once the session has closed.
+ * Rejects if the session could not be opened, or the shell exited with a non 0 code.
+ */
+async function runShellCommands(self: SSHInstance, sshClient: ssh.Client, cmds: string): Promise<void> {
+	return new Promise((resolve, reject) => {
+		sshClient.shell((err, stream) => {
+			if (err) {
+				reject(new Error(`Failed to open shell session: ${err.message}`))
+				return
+			}
+
+			let streamError: Error | undefined
+
+			stream
+				.on('close', (code?: number | null) => {
+					self.log('debug', 'Shell session closed with code: ' + code)
+					if (streamError) {
+						reject(new Error(`Shell session failed: ${streamError.message}`))
+					} else if (code !== 0) {
+						reject(new Error(`Shell session exited with code ${code}`))
+					} else {
+						resolve()
+					}
+				})
+				.on('data', (data: Buffer) => {
+					self.log('debug', data.toString())
+				})
+				.on('error', (e: Error) => {
+					streamError = e
+					sshClient.end()
+				})
+
+			// make sure to send an exit at the end, so that the shell session ends when the commands are done
+			const input = cmds + '\nexit\n'
+
+			self.log('debug', 'Executing commands: ' + input)
+			stream.end(input)
+		})
+	})
+}
 
 export function updateActionDefinitions(self: SSHInstance): void {
 	const setCommandError = (isError: boolean) => {
 		self.setVariableValues({ [CMD_ERROR_VAR_NAME]: isError })
 		self.checkFeedbacks(CMD_ERROR_FEEDBACK_NAME)
+	}
+
+	const getReadyClient = (): ssh.Client => {
+		const sshClient = self.sshClient
+		if (!sshClient || !self.sshReady) throw new Error('SSH connection is not ready')
+		return sshClient
 	}
 
 	self.setActionDefinitions({
@@ -15,71 +125,35 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					id: 'cmd',
 					type: 'textinput',
 					label: 'Command',
-					tooltip:
-						'Executes command(s) on the remove server. You can execute multiple commands asynchronously if you separate them with \\n.\nSee help page for more info.',
+					description:
+						'Each line is run as a separate command. All of the commands are started at the same time, without waiting for each other.',
 					useVariables: true,
+					multiline: true,
 				},
 			],
 			callback: async (event) => {
 				// make sure that we start our execution status as OK
 				setCommandError(false)
 
-				const sshClient = self.sshClient
-				if (!sshClient || !self.sshReady) {
-					self.log('warn', 'Cannot execute command, SSH connection is not ready')
+				try {
+					const sshClient = getReadyClient()
+
+					// Companion resolves useVariables options before invoking the callback.
+					const cmds = String(event.options.cmd ?? '')
+						.split(/\r?\n/)
+						.filter((cmd) => cmd.trim() !== '')
+
+					const results = await Promise.allSettled(cmds.map(async (cmd) => runExecCommand(self, sshClient, cmd)))
+
+					const failures = results.flatMap((result) =>
+						result.status === 'rejected'
+							? [result.reason instanceof Error ? result.reason.message : String(result.reason)]
+							: [],
+					)
+					if (failures.length) throw new Error(failures.join('\n'))
+				} catch (e) {
 					setCommandError(true)
-					return
-				}
-
-				// Companion resolves useVariables options before invoking the callback.
-				const cmdParsed = String(event.options.cmd ?? '')
-
-				// we need to check for line breaks and execute each line as a separate command
-				// NOTE: if you need \n to be in the string without a linefeed, you can use \\n to escape \n representing linefeed
-				const currentCmds = cmdParsed.split(/\\*(?<!\\)\\n/g)
-
-				for (const element of currentCmds) {
-					// make sure to replace any \\n with a regular \n
-					const currentCmd = element.replace(/\\\\n/g, '\\n')
-					if (!currentCmd.trim()) continue
-
-					self.log('debug', 'Executing command: ' + currentCmd)
-
-					try {
-						sshClient.exec(currentCmd, (err, stream) => {
-							if (err) {
-								self.log('error', 'Command: ' + currentCmd + ' failed to execute: ' + err.message)
-								setCommandError(true)
-								return
-							}
-
-							stream.stderr.on('data', (data: Buffer) => {
-								// here is where a STDERR happened
-								setCommandError(true)
-								self.log('error', 'Command: ' + currentCmd + ' wrote to STDERR: ' + data.toString())
-							})
-
-							stream.on('exit', (code: number | null) => {
-								if (code !== 0) {
-									// we have an error code that is not 0 coming back, show error status
-									setCommandError(true)
-									self.log('error', 'Command: ' + currentCmd + ' exited with error code: ' + code)
-								}
-							})
-
-							stream.on('data', (data: Buffer) => {
-								self.log('debug', data.toString())
-							})
-
-							stream.on('error', (e: Error) => {
-								self.log('error', 'Command: ' + currentCmd + ' stream error: ' + e.message)
-								setCommandError(true)
-							})
-						})
-					} catch (e) {
-						self.log('error', 'Command: ' + currentCmd + ' failed to execute: ' + e)
-						setCommandError(true)
-					}
+					throw e
 				}
 			},
 		},
@@ -90,67 +164,24 @@ export function updateActionDefinitions(self: SSHInstance): void {
 					id: 'cmd',
 					type: 'textinput',
 					label: 'Command',
-					tooltip:
-						'Execute command(s) on the remote server using a shell session. You can execute multiple commands sequentially if you separate them with \\n.\nSee help page for more info.',
+					description:
+						'Runs in an interactive shell session. Each line is run in order, after the previous one has finished.',
 					useVariables: true,
+					multiline: true,
 				},
 			],
 			callback: async (event) => {
 				// make sure that we start our execution status as OK
 				setCommandError(false)
 
-				const sshClient = self.sshClient
-				if (!sshClient || !self.sshReady) {
-					self.log('warn', 'Cannot execute command, SSH connection is not ready')
-					setCommandError(true)
-					return
-				}
-
-				// Companion resolves useVariables options before invoking the callback.
-				const cmdParsed = String(event.options.cmd ?? '')
-
-				self.log('debug', 'Executing advanced command: ' + cmdParsed)
-
 				try {
-					sshClient.shell((err, stream) => {
-						if (err) {
-							self.log('error', 'Failed to open shell session: ' + err.message)
-							setCommandError(true)
-							return
-						}
+					const sshClient = getReadyClient()
 
-						stream
-							.on('close', (code: number | null | undefined) => {
-								self.log('debug', 'stream closed with code: ' + code)
-								if (code !== 0) {
-									setCommandError(true)
-								}
-							})
-							.on('data', (data: Buffer) => {
-								self.log('debug', data.toString())
-							})
-							.on('error', (e: Error) => {
-								self.log('error', 'Stream error: ' + e.message)
-								setCommandError(true)
-								sshClient.end()
-							})
-
-						// we need to check for line breaks and execute each line as a separate command
-						// NOTE: if you need \n to be in the string without a linefeed, you can use \\n to escape \n representing linefeed
-						let currentCmd = cmdParsed.replace(/\\*(?<!\\)\\n/g, '\n')
-
-						// make sure to replace any \\n with a regular \n
-						currentCmd = currentCmd.replace(/\\\\n/g, '\\n')
-
-						// make sure to concat a \nexit\n at the end, so that we can end the shell session when we are done executing commands
-						currentCmd = currentCmd + '\nexit\n'
-
-						self.log('debug', 'Executing command: ' + currentCmd)
-						stream.end(currentCmd)
-					})
+					// Companion resolves useVariables options before invoking the callback.
+					await runShellCommands(self, sshClient, String(event.options.cmd ?? ''))
 				} catch (e) {
-					self.log('error', 'Failed to open shell session: ' + e)
 					setCommandError(true)
+					throw e
 				}
 			},
 		},

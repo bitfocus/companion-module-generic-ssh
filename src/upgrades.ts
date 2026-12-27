@@ -1,4 +1,4 @@
-import type { CompanionStaticUpgradeScript } from '@companion-module/base'
+import type { CompanionMigrationAction, CompanionStaticUpgradeScript } from '@companion-module/base'
 import {
 	DEFAULT_HANDSHAKE_TIMEOUT,
 	DEFAULT_KEEPALIVE_INTERVAL,
@@ -68,7 +68,36 @@ const moveCredentialsToSecrets: CompanionStaticUpgradeScript<SSHConfig, SSHSecre
 	}
 }
 
+/**
+ * The command inputs used to be single line, with `\n` to separate commands and `\\n` to represent a literal `\n`.
+ * They are now multiline, so convert the escapes into real line breaks.
+ */
+const convertCommandsToMultiline: CompanionStaticUpgradeScript<SSHConfig, SSHSecrets> = (_context, props) => {
+	const updatedActions: CompanionMigrationAction[] = []
+
+	for (const action of props.actions) {
+		if (action.actionId !== 'execCommand' && action.actionId !== 'shellCommand') continue
+
+		const cmd = action.options.cmd
+		if (typeof cmd !== 'string') continue
+
+		const newCmd = cmd
+			// `\n` not preceeded by a backslash is a line break
+			.replace(/(?<!\\)\\n/g, '\n')
+			// `\\n` is a literal `\n`
+			.replace(/\\\\n/g, '\\n')
+
+		if (newCmd !== cmd) {
+			action.options.cmd = newCmd
+			updatedActions.push(action)
+		}
+	}
+
+	return { updatedConfig: null, updatedActions, updatedFeedbacks: [] }
+}
+
 export const UpgradeScripts: CompanionStaticUpgradeScript<SSHConfig, SSHSecrets>[] = [
 	convertNumericConfigFields,
 	moveCredentialsToSecrets,
+	convertCommandsToMultiline,
 ]
